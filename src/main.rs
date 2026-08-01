@@ -1,5 +1,6 @@
 mod anthropic;
 mod classroom;
+mod code_problem;
 mod elo;
 mod model;
 mod moves;

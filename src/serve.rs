@@ -190,7 +190,14 @@ pub struct ServeContext {
     /// in the portable vault file.
     app_state: Value,
     job: Option<RunningJob>,
+    code_job: Option<CodeJob>,
     classroom: Option<crate::classroom::host::HostHandle>,
+}
+
+/// One coding problem being authored and verified in the background.
+struct CodeJob {
+    job_id: String,
+    result: Arc<Mutex<Option<std::result::Result<crate::code_problem::CodeProblem, String>>>>,
 }
 
 /// Everything a learner would grieve losing, in one portable file. It
@@ -295,6 +302,7 @@ impl ServeContext {
             learner,
             app_state,
             job: None,
+            code_job: None,
             classroom: None,
         };
         context.adopt_vault_if_richer();
@@ -396,6 +404,12 @@ async fn dispatch(context: &mut ServeContext, method: &str, params: Value) -> Re
         "mastery_status" => Ok(mastery_status(context)),
         "start_session" => start_session(context, &params),
         "preparation_status" => preparation_status(context, &params),
+        "build_code_problem" => build_code_problem(context, &params),
+        "code_problem_status" => code_problem_status(context, &params),
+        "judge_code" => judge_code(context, &params).await,
+        "list_code_problems" => Ok(json!({
+            "problems": crate::code_problem::list(&context.data_dir)
+        })),
         "record_results" => record_results(context, &params),
         "record_attempts" => record_attempts(context, &params),
         "record_feedback" => record_feedback(context, &params),
@@ -1540,6 +1554,107 @@ fn question_set_partial(
         manifest.insert("requested_count".into(), json!(requested));
     }
     set
+}
+
+// ---------------------------------------------------------------------------
+// Coding problems (LeetCode-style, Polygon-verified, judged on device)
+// ---------------------------------------------------------------------------
+
+fn build_code_problem(context: &mut ServeContext, params: &Value) -> Result<Value> {
+    let root = library_root(context)?;
+    let rel_paths: Vec<String> = params
+        .get("note_paths")
+        .and_then(Value::as_array)
+        .context("build_code_problem requires note_paths")?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if rel_paths.is_empty() {
+        bail!("select at least one note");
+    }
+    let api_key = params
+        .get("api_key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let abs_paths: Vec<PathBuf> = rel_paths.iter().map(|rel| root.join(rel)).collect();
+    // Coding problems keep each note a SEPARATE source: the author is told
+    // to weave techniques across notes, so no enveloping, no folder rules —
+    // this is the one path where cross-topic composition is the point.
+    let mut sources = collect_sources(&abs_paths).context("source preflight failed")?;
+    for (source, rel) in sources.iter_mut().zip(&rel_paths) {
+        source.note_paths = vec![rel.clone()];
+    }
+    let provider = context.config.provider.clone();
+    let model = match provider.as_str() {
+        "gemini" => "gemini-3.5-flash".to_owned(),
+        "openai" => "gpt-5.6-terra".to_owned(),
+        "ollama" => context.config.ollama_model.clone(),
+        "claude-code" => format!("claude-code-{}", context.config.cli_model),
+        "codex" => format!("codex-cli-{}", context.config.codex_model),
+        _ => "claude-sonnet-5".to_owned(),
+    };
+    let client = AnthropicClient::from_provider(&provider, api_key)?;
+    let ledger_dir = context.data_dir.join("code-problems");
+    std::fs::create_dir_all(&ledger_dir)?;
+    let pipeline_config = crate::pipeline::PipelineConfig {
+        count: 1,
+        budget_usd: DEFAULT_JOB_BUDGET_USD,
+        author_model: model.clone(),
+        validator_model: model.clone(),
+        max_attempts: 1,
+        quality_tier: context.config.quality_tier.clone(),
+        ledger_path: ledger_dir.join("code-job.json"),
+        inventory_path: ledger_dir.join("code-inventory.json"),
+        cache_dir: context.data_dir.join("cache"),
+        skill_by_hash: BTreeMap::new(),
+    };
+    let ledger = Arc::new(Mutex::new(crate::pipeline::new_ledger(&pipeline_config, &sources)));
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let result: Arc<Mutex<Option<std::result::Result<crate::code_problem::CodeProblem, String>>>> =
+        Arc::new(Mutex::new(None));
+    let done = result.clone();
+    let data_dir = context.data_dir.clone();
+    tokio::spawn(async move {
+        let outcome = crate::code_problem::build(&client, &model, &sources, &data_dir, &ledger)
+            .await
+            .map_err(|error| humanize_error(&format!("{error:#}")));
+        *done.lock().expect("code job lock") = Some(outcome);
+    });
+    context.code_job = Some(CodeJob { job_id: job_id.clone(), result });
+    Ok(json!({"job_id": job_id}))
+}
+
+fn code_problem_status(context: &ServeContext, params: &Value) -> Result<Value> {
+    let requested = params.get("job_id").and_then(Value::as_str).unwrap_or_default();
+    match &context.code_job {
+        Some(job) if job.job_id == requested => {
+            match job.result.lock().expect("code job lock").clone() {
+                None => Ok(json!({"state": "building"})),
+                Some(Ok(problem)) => Ok(json!({"state": "ready", "problem": problem})),
+                Some(Err(error)) => Ok(json!({"state": "failed", "error": error})),
+            }
+        }
+        _ => Ok(json!({
+            "state": "failed",
+            "error": "This build did not survive a backend restart. Start it again."
+        })),
+    }
+}
+
+async fn judge_code(context: &ServeContext, params: &Value) -> Result<Value> {
+    let problem_id = params
+        .get("problem_id")
+        .and_then(Value::as_str)
+        .context("judge_code requires problem_id")?;
+    let code = params
+        .get("code")
+        .and_then(Value::as_str)
+        .context("judge_code requires code")?;
+    let mode = params.get("mode").and_then(Value::as_str).unwrap_or("samples");
+    crate::code_problem::judge(&context.data_dir, problem_id, code, mode).await
 }
 
 // ---------------------------------------------------------------------------
