@@ -180,6 +180,11 @@ struct RunningJob {
     /// Rel-paths per source sha (a grouped envelope spans several notes).
     rel_by_hash: BTreeMap<String, Vec<String>>,
     result: Arc<Mutex<Option<std::result::Result<Vec<CandidateQuestion>, String>>>>,
+    /// When the selection is coding material, one requested slot is a
+    /// LeetCode-style problem built alongside the question pipeline. None
+    /// inside the mutex means still building.
+    code_planned: bool,
+    code_result: Arc<Mutex<Option<std::result::Result<crate::code_problem::CodeProblem, String>>>>,
 }
 
 pub struct ServeContext {
@@ -1011,6 +1016,19 @@ fn start_session(context: &mut ServeContext, params: &Value) -> Result<Value> {
         );
     }
     let loaded = collect_sources(&abs_paths).context("source preflight failed")?;
+    // Coding selections automatically dedicate one requested slot to a
+    // LeetCode-style problem built alongside the question pipeline. The
+    // classifier decides eligibility, never folder names, and the problem
+    // deliberately weaves techniques across the selected notes.
+    let coding_notes = loaded.iter().filter(|s| s.domain == "computer-science").count();
+    let code_planned = count >= 3 && coding_notes * 2 >= loaded.len().max(1);
+    let code_sources = if code_planned {
+        pick_code_sources(&loaded, &root, &context.learner)
+    } else {
+        Vec::new()
+    };
+    let code_planned = code_planned && !code_sources.is_empty();
+    let mcq_count = if code_planned { count - 1 } else { count };
     let (sources, mut rel_by_hash) = compose_envelopes(loaded, &root, combine_topics)?;
 
     // Priority-ranked spare topics (daily practice sends its unpicked
@@ -1058,7 +1076,7 @@ fn start_session(context: &mut ServeContext, params: &Value) -> Result<Value> {
     // the real limit); a wide fixed guard remains purely as a runaway stop.
     let budget_usd = DEFAULT_JOB_BUDGET_USD;
     let pipeline_config = PipelineConfig {
-        count,
+        count: mcq_count,
         budget_usd,
         // The requested model; non-Anthropic providers resolve the actual
         // tier per call from effort. Distinct names also key the cache, so
@@ -1088,9 +1106,33 @@ fn start_session(context: &mut ServeContext, params: &Value) -> Result<Value> {
     };
     // A stale inventory from the previous job must never be reported as this
     // job's progress.
-    write_inventory_checkpoint(&pipeline_config.inventory_path, &[], count, false)?;
+    write_inventory_checkpoint(&pipeline_config.inventory_path, &[], mcq_count, false)?;
     let client = AnthropicClient::from_provider(&context.config.provider, api_key)?;
     let ledger = Arc::new(Mutex::new(new_ledger(&pipeline_config, &sources)));
+    // The coding slot builds concurrently with the question pipeline and
+    // shares its cost ledger.
+    let code_result: Arc<
+        Mutex<Option<std::result::Result<crate::code_problem::CodeProblem, String>>>,
+    > = Arc::new(Mutex::new(None));
+    if code_planned {
+        let done = code_result.clone();
+        let code_client = client.clone();
+        let code_model = pipeline_config.author_model.clone();
+        let code_ledger = ledger.clone();
+        let code_dir = context.data_dir.clone();
+        tokio::spawn(async move {
+            let outcome = crate::code_problem::build(
+                &code_client,
+                &code_model,
+                &code_sources,
+                &code_dir,
+                &code_ledger,
+            )
+            .await
+            .map_err(|error| humanize_error(&format!("{error:#}")));
+            *done.lock().expect("code slot lock") = Some(outcome);
+        });
+    }
     let job_id = ledger.lock().expect("ledger lock").job_id.clone();
     write_ledger(
         &pipeline_config.ledger_path,
@@ -1178,6 +1220,8 @@ fn start_session(context: &mut ServeContext, params: &Value) -> Result<Value> {
         inventory_path: results_dir.join("validated-inventory.json"),
         rel_by_hash,
         result,
+        code_planned,
+        code_result,
     });
     job_response(context)
 }
@@ -1349,7 +1393,8 @@ fn job_response(context: &mut ServeContext) -> Result<Value> {
             // are accepted. Adaptive serving needs a spread, so wait for 3.
             if accepted >= 3 {
                 let items = inventory.map(|inv| inv.items).unwrap_or_default();
-                let set = question_set_partial(&job.job_id, &items, &job.rel_by_hash, job.requested);
+                let mut set = question_set_partial(&job.job_id, &items, &job.rel_by_hash, job.requested);
+                append_code_question(&mut set, job);
                 return Ok(json!({
                     "status": "ready",
                     "question_set": set,
@@ -1392,8 +1437,28 @@ fn job_response(context: &mut ServeContext) -> Result<Value> {
             }
         })),
         Some(Ok(items)) => {
-            let set =
+            // The MCQ pipeline settled, but a planned coding slot may still
+            // be verifying: hold the session open until it resolves so the
+            // problem is never silently dropped. A failed build degrades to
+            // one fewer question rather than failing the session.
+            if job.code_planned && job.code_result.lock().expect("code slot lock").is_none() {
+                return Ok(json!({
+                    "status": "preparing",
+                    "question_set": Value::Null,
+                    "job": {
+                        "job_id": job.job_id, "state": "preparing", "phase": "code_problem",
+                        "completed_units": accepted as u64,
+                        "total_units": job.requested as u64,
+                        "message": "Verifying the coding problem…",
+                        "error": Value::Null,
+                        "known_cost_microusd": cost_microusd,
+                        "calls_without_cost": 0
+                    }
+                }));
+            }
+            let mut set =
                 question_set_partial(&job.job_id, &items, &job.rel_by_hash, job.requested);
+            append_code_question(&mut set, job);
             store_json(
                 &context.data_dir.join("sessions").join(format!("{}.json", job.job_id)),
                 &set,
@@ -1412,6 +1477,155 @@ fn job_response(context: &mut ServeContext) -> Result<Value> {
             let _ = context.save_config();
             Ok(json!({"status": "ready", "question_set": set, "job": Value::Null}))
         }
+    }
+}
+
+/// The coding slot's material, chosen with the folder structure as the
+/// intelligence: folders are the vault's topics, so the problem weaves TWO
+/// topics by picking the learner's weakest folder pairing — one note from
+/// each — instead of dumping the whole selection on the author. A one-topic
+/// selection goes deep with up to two notes from that folder. The session's
+/// start time rotates choices so repeated sessions vary their pairings.
+fn pick_code_sources(
+    loaded: &[crate::model::SourceDocument],
+    root: &Path,
+    learner: &LearnerState,
+) -> Vec<crate::model::SourceDocument> {
+    let rel_of = |source: &crate::model::SourceDocument| {
+        source
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&source.path)
+            .to_string_lossy()
+            .to_string()
+    };
+    let mut by_folder: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, source) in loaded.iter().enumerate() {
+        if source.domain != "computer-science" {
+            continue;
+        }
+        let rel = rel_of(source);
+        let folder = rel.rsplit_once('/').map(|(dir, _)| dir.to_owned()).unwrap_or_default();
+        by_folder.entry(folder).or_default().push(index);
+    }
+    if by_folder.is_empty() {
+        return Vec::new();
+    }
+    // Weakness per note: unpracticed notes are the most interesting.
+    let weakness = |index: usize| -> f64 {
+        let rel = rel_of(&loaded[index]);
+        match learner.notes.get(&rel) {
+            Some(state) if state.observations > 0 => 1.0 - (state.skill / 100.0).clamp(0.0, 1.0),
+            _ => 1.1,
+        }
+    };
+    let mut folders: Vec<(String, f64)> = by_folder
+        .iter()
+        .map(|(folder, indices)| {
+            let total: f64 = indices.iter().map(|&i| weakness(i)).sum();
+            (folder.clone(), total / indices.len() as f64)
+        })
+        .collect();
+    folders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    // Rotate among the top weak folders so back-to-back sessions do not
+    // always pair the same two topics.
+    let salt = (Utc::now().timestamp_micros() as usize) | 1;
+    let pool = folders.len().min(4);
+    let first = folders[salt % pool].0.clone();
+    let second = (folders.len() > 1).then(|| {
+        let mut pick = folders[(salt / 7) % pool].0.clone();
+        if pick == first {
+            pick = folders
+                .iter()
+                .map(|(folder, _)| folder.clone())
+                .find(|folder| *folder != first)
+                .unwrap_or_else(|| first.clone());
+        }
+        pick
+    });
+    let mut chosen: Vec<usize> = Vec::new();
+    let mut take_weakest = |folder: &str, how_many: usize, chosen: &mut Vec<usize>| {
+        let mut indices = by_folder.get(folder).cloned().unwrap_or_default();
+        indices.sort_by(|&a, &b| {
+            weakness(b).partial_cmp(&weakness(a)).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for index in indices.into_iter().take(how_many) {
+            if !chosen.contains(&index) {
+                chosen.push(index);
+            }
+        }
+    };
+    match second {
+        Some(second) if second != first => {
+            take_weakest(&first, 1, &mut chosen);
+            take_weakest(&second, 1, &mut chosen);
+        }
+        _ => take_weakest(&first, 2, &mut chosen),
+    }
+    chosen
+        .into_iter()
+        .map(|index| {
+            let mut per_note = loaded[index].clone();
+            let rel = rel_of(&loaded[index]);
+            // The folder is the topic label; surface it to the author so
+            // the weave is between TOPICS, not just files.
+            let folder = rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+            let topic = folder.rsplit('/').next().unwrap_or(folder);
+            if !topic.is_empty() {
+                per_note.name = format!("{topic} :: {}", per_note.name);
+            }
+            per_note.note_paths = vec![rel];
+            per_note
+        })
+        .collect()
+}
+
+/// When the job's coding slot has produced a verified problem, append it to
+/// the delivered set as a `type: "coding"` question. Idempotent across
+/// polls; the manifest's per-item lineage gains the problem's notes so a
+/// finished session banks evidence for every woven topic.
+fn append_code_question(set: &mut Value, job: &RunningJob) {
+    if !job.code_planned {
+        return;
+    }
+    let slot = job.code_result.lock().expect("code slot lock").clone();
+    let Some(Ok(problem)) = slot else { return };
+    let qid = format!("code-{}", problem.id);
+    let note_paths = problem.note_paths.clone();
+    let Some(questions) = set.get_mut("questions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if questions.iter().any(|q| q.get("id") == Some(&json!(qid))) {
+        return;
+    }
+    let source_path = note_paths.first().cloned().unwrap_or_default();
+    let problem_json = match serde_json::to_value(&problem) {
+        Ok(value) => value,
+        Err(_) => return,
+    };
+    questions.push(json!({
+        "id": qid,
+        "type": "coding",
+        "question_text": problem.title.clone(),
+        "options": [],
+        "explanation": "",
+        "correct_answer": "",
+        "source_title": note_title(&source_path),
+        "source_path": source_path,
+        "source_paths": note_paths.clone(),
+        "difficulty": problem.difficulty.clone(),
+        "mastery_weight": 1.0,
+        "pedagogical_role": "application",
+        "rating": Value::Null,
+        "code_problem": problem_json,
+    }));
+    if let Some(paths) = set
+        .get_mut("generation_manifest")
+        .and_then(Value::as_object_mut)
+        .and_then(|manifest| manifest.get_mut("item_source_paths"))
+        .and_then(Value::as_object_mut)
+    {
+        paths.insert(qid, json!(note_paths));
     }
 }
 

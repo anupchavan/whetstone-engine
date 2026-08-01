@@ -23,7 +23,11 @@ use crate::anthropic::{AnthropicClient, MessageSpec};
 use crate::model::{JobLedger, SourceDocument};
 
 const HIDDEN_TESTS: usize = 20;
+/// Seeds 1..=BRUTE_CHECKED are small enough (by generator contract) for the
+/// brute-force solution; the reference is stress-tested against it there.
+const BRUTE_CHECKED: usize = 12;
 const RUN_TIMEOUT: Duration = Duration::from_secs(2);
+const BRUTE_TIMEOUT: Duration = Duration::from_secs(6);
 const GEN_TIMEOUT: Duration = Duration::from_secs(5);
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_TEST_BYTES: usize = 512 * 1024;
@@ -60,6 +64,16 @@ struct Authored {
     solution_class: String,
     harness_main: String,
     generator_cpp: String,
+    /// Polygon-style validator: reads a test input, exits nonzero when the
+    /// format or a constraint is violated.
+    validator_cpp: String,
+    /// Obviously-correct slow solution; the reference must agree with it on
+    /// every brute-checkable test.
+    brute_class: String,
+    /// A plausible wrong approach; the suite must REJECT it or the tests
+    /// are too weak to ship.
+    wrong_class: String,
+    wrong_reason: String,
     samples: Vec<CodeSample>,
 }
 
@@ -134,22 +148,26 @@ pub async fn build(
 
 fn authoring_task(sources: &[SourceDocument], feedback: &str) -> String {
     let names: Vec<&str> = sources.iter().map(|s| s.name.as_str()).collect();
+    let brute_checked = BRUTE_CHECKED;
     format!(
         r#"CODING PROBLEM AUTHORING ROLE. The registered source notes precede this instruction. Compose ONE original LeetCode-style problem in C++.
 
-COMPOSITION: when two or more notes are provided, the problem must genuinely weave techniques from AT LEAST TWO of them into one task (e.g. a bit-manipulation trick inside a greedy schedule). Notes available: {names:?}. Never copy an existing well-known problem; transform the ideas into a fresh scenario.
+COMPOSITION: with ONE note, go deep on that note's technique — its invariants, boundaries, and the mistake its learners actually make. With two or more notes, genuinely weave techniques from at least two into one task (e.g. a bit-manipulation trick inside a greedy schedule). Notes available: {names:?}. Never copy an existing well-known problem; transform the ideas into a fresh scenario.
 
 CONTRACT (all fields required):
-- statement_md: the problem statement in Markdown, LeetCode register: scenario, precise task, then examples restated as `Input:` / `Output:` / `Explanation:` lines. All I/O is via stdin/stdout; the statement must specify the exact input format (first line, second line, ...) and output format.
+- statement_md: the problem statement in Markdown, LeetCode register: scenario, precise task, then examples restated as `Input:` / `Output:` / `Explanation:` lines. All I/O is via stdin/stdout; the statement must specify the exact input format (first line, second line, ...) and output format. The answer for any input must be UNIQUE (no special-judge problems).
 - constraints: bullet strings with explicit bounds (sizes, value ranges). Bounds must make the intended solution necessary: brute force must be too slow at the top of the range when the notes teach an optimized approach.
 - starter_code: a complete C++17 skeleton the learner edits — includes, a `class Solution {{ public: ... }};` with ONE method to implement (body `// your code here`), and NO main function. Choose a natural signature for the task.
 - harness_main: ONLY a `main()` function (plus any needed includes guarded to not duplicate the starter's) that reads stdin in the stated format, constructs the arguments, calls the Solution method, and prints the answer in the stated output format. It will be concatenated AFTER the learner's code and must compile against the starter signature.
 - solution_class: the full correct `class Solution` implementation (same signature) using the intended efficient approach.
-- generator_cpp: a COMPLETE standalone C++17 program: takes one integer seed as argv[1], prints exactly one test input in the stated format. Seeds 1-5 are edge cases (minimum sizes, maximum bounds, ties, degenerate structure); seeds above 5 are randomized within the constraints (seed the RNG with the given seed for determinism). Sizes at high seeds must reach the constraint maxima.
+- brute_class: a SECOND complete `class Solution` implementation, renamed `class Brute` with the same method shape, that is obviously correct and deliberately naive (exhaustive search, no cleverness). It will be machine-compared against solution_class on every small test; any disagreement rejects the problem, so favor transparency over speed.
+- wrong_class: a THIRD implementation, `class Wrong`, embodying the most tempting incorrect approach for this task (the greedy without sorting, the off-by-one boundary, the missing tie rule — ideally the mistake the notes warn about). The generated suite MUST make it fail; if every test passes it, the tests are too weak and the problem is rejected. State the flaw in wrong_reason.
+- validator_cpp: a COMPLETE standalone C++17 program that reads a candidate test input from stdin and exits with code 0 only when the format matches the statement exactly and EVERY stated constraint holds (sizes, ranges, structural conditions); print the violation to stderr and exit 1 otherwise. Every generated test is validated before use.
+- generator_cpp: a COMPLETE standalone C++17 program: takes one integer seed as argv[1], prints exactly one test input in the stated format. Seed contract: seeds 1-5 are handcrafted edge cases (minimum sizes, boundary values, ties, degenerate structure); seeds 6-{brute_checked} are small randomized tests whose sizes stay within brute-force reach (the naive solution must finish them in a few seconds); seeds above {brute_checked} are large adversarial tests reaching the constraint maxima, shaped to break the wrong approach (worst-case orderings, antisorted data, maximal collisions). Seed the RNG with the given seed for determinism.
 - samples: 2 or 3 sample cases with exact input, exact expected output, and a one-line explanation. These appear to the learner; the hidden suite is generated, not written by you.
 - title, difficulty (easy|medium|hard).
 
-Print formats must be exact: no trailing prompts, no labels, newline-terminated. The reference solution will be RUN on your samples; any mismatch rejects the problem.{feedback}"#
+Print formats must be exact: no trailing prompts, no labels, newline-terminated. Local verification will compile everything, validate every generated test, RUN the reference on your samples, stress-compare reference vs brute on small tests, and require the wrong approach to fail — any gate failure rejects the problem.{feedback}"#
     )
 }
 
@@ -163,8 +181,12 @@ fn authored_schema() -> Value {
             "constraints": {"type": "array", "items": {"type": "string"}},
             "starter_code": {"type": "string"},
             "solution_class": {"type": "string"},
+            "brute_class": {"type": "string"},
+            "wrong_class": {"type": "string"},
+            "wrong_reason": {"type": "string"},
             "harness_main": {"type": "string"},
             "generator_cpp": {"type": "string"},
+            "validator_cpp": {"type": "string"},
             "samples": {"type": "array", "items": {
                 "type": "object", "additionalProperties": false,
                 "properties": {
@@ -174,7 +196,7 @@ fn authored_schema() -> Value {
                 "required": ["input", "output", "explanation"]
             }}
         },
-        "required": ["title", "difficulty", "statement_md", "constraints", "starter_code", "solution_class", "harness_main", "generator_cpp", "samples"]
+        "required": ["title", "difficulty", "statement_md", "constraints", "starter_code", "solution_class", "brute_class", "wrong_class", "wrong_reason", "harness_main", "generator_cpp", "validator_cpp", "samples"]
     })
 }
 
@@ -194,16 +216,36 @@ async fn materialize(
     std::fs::create_dir_all(&work)?;
 
     let reference_src = format!("{}\n\n{}", authored.solution_class, authored.harness_main);
+    let brute_src = format!(
+        "{}\nusing Solution = Brute;\n\n{}",
+        authored.brute_class, authored.harness_main
+    );
+    let wrong_src = format!(
+        "{}\nusing Solution = Wrong;\n\n{}",
+        authored.wrong_class, authored.harness_main
+    );
     let reference = compile(&work, "reference", &reference_src)
         .await
         .context("the reference solution plus harness failed to compile")?;
+    let brute = compile(&work, "brute", &brute_src)
+        .await
+        .context("the brute-force solution failed to compile")?;
+    let wrong = compile(&work, "wrong", &wrong_src)
+        .await
+        .context("the wrong-approach solution failed to compile")?;
     let generator = compile(&work, "generator", &authored.generator_cpp)
         .await
         .context("the generator failed to compile")?;
+    let validator = compile(&work, "validator", &authored.validator_cpp)
+        .await
+        .context("the validator failed to compile")?;
 
-    // The model's samples are its only testable claims: the reference must
-    // reproduce them exactly, or the problem is rejected.
+    // The model's samples are its only hand-written claims: they must pass
+    // the validator, and the reference must reproduce them exactly.
     for (index, sample) in authored.samples.iter().enumerate() {
+        run(&validator, &[], &sample.input, RUN_TIMEOUT)
+            .await
+            .with_context(|| format!("sample {} fails your own validator", index + 1))?;
         let out = run(&reference, &[], &sample.input, RUN_TIMEOUT)
             .await
             .with_context(|| format!("reference crashed or timed out on sample {}", index + 1))?;
@@ -217,9 +259,12 @@ async fn materialize(
         }
     }
 
-    // Hidden suite: generator seeds -> inputs; reference -> expected outputs.
+    // Hidden suite: generator -> validator -> reference expected output,
+    // with the reference stress-checked against the brute force on every
+    // small test (the Polygon discipline that catches a wrong reference).
     let tests_dir = dir.join("tests");
     std::fs::create_dir_all(&tests_dir)?;
+    let mut tests: Vec<(usize, String, String)> = Vec::new();
     for seed in 1..=HIDDEN_TESTS {
         let input = run(&generator, &[seed.to_string()], "", GEN_TIMEOUT)
             .await
@@ -230,11 +275,46 @@ async fn materialize(
         if input.len() > MAX_TEST_BYTES {
             bail!("generator produced an oversized test for seed {seed}");
         }
+        run(&validator, &[], &input, RUN_TIMEOUT)
+            .await
+            .with_context(|| format!("generated test {seed} violates the validator — generator and constraints disagree"))?;
         let expected = run(&reference, &[], &input, RUN_TIMEOUT)
             .await
             .with_context(|| format!("reference crashed or timed out on generated test {seed} — the intended solution may not meet its own constraints"))?;
+        if seed <= BRUTE_CHECKED {
+            let slow = run(&brute, &[], &input, BRUTE_TIMEOUT)
+                .await
+                .with_context(|| format!("brute force could not finish small test {seed}; the generator's small seeds are too large"))?;
+            if !tokens_match(&expected, &slow) {
+                bail!(
+                    "reference and brute force DISAGREE on test {seed}: reference {:?}, brute {:?} — the intended solution is wrong",
+                    trim_to(expected.trim(), 200),
+                    trim_to(slow.trim(), 200)
+                );
+            }
+        }
         std::fs::write(tests_dir.join(format!("{seed}.in")), &input)?;
         std::fs::write(tests_dir.join(format!("{seed}.out")), &expected)?;
+        tests.push((seed, input, expected));
+    }
+
+    // Suite strength: the declared wrong approach must fail somewhere. A
+    // suite that passes it would also pass a learner making that mistake.
+    let mut wrong_failed = false;
+    for (_, input, expected) in &tests {
+        match run(&wrong, &[], input, RUN_TIMEOUT).await {
+            Ok(out) if tokens_match(&out, expected) => continue,
+            _ => {
+                wrong_failed = true;
+                break;
+            }
+        }
+    }
+    if !wrong_failed {
+        bail!(
+            "the wrong approach ({}) passes every generated test; strengthen the generator's adversarial seeds until it fails",
+            authored.wrong_reason
+        );
     }
 
     let problem = CodeProblem {
