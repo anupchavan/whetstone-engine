@@ -1103,6 +1103,7 @@ fn start_session(context: &mut ServeContext, params: &Value) -> Result<Value> {
         inventory_path: results_dir.join("validated-inventory.json"),
         cache_dir: context.data_dir.join("cache"),
         skill_by_hash,
+        recent_stems: recent_session_stems(&context.data_dir),
     };
     // A stale inventory from the previous job must never be reported as this
     // job's progress.
@@ -1480,6 +1481,40 @@ fn job_response(context: &mut ServeContext) -> Result<Value> {
     }
 }
 
+/// Stems the learner saw in their last few sessions, truncated for the
+/// author's avoid-list: repetition is a quality defect the pipeline can
+/// only fix if it remembers what it already asked.
+fn recent_session_stems(data_dir: &Path) -> Vec<String> {
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(data_dir.join("sessions"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
+                    Some((modified, entry.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut stems = Vec::new();
+    for (_, path) in files.into_iter().take(3) {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let Ok(set) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        for question in set.get("questions").and_then(Value::as_array).into_iter().flatten() {
+            let Some(text) = question.get("question_text").and_then(Value::as_str) else {
+                continue;
+            };
+            let stem: String = text.chars().take(140).collect();
+            stems.push(stem);
+            if stems.len() >= 12 {
+                return stems;
+            }
+        }
+    }
+    stems
+}
+
 /// The coding slot's material, chosen with the folder structure as the
 /// intelligence: folders are the vault's topics, so the problem weaves TWO
 /// topics by picking the learner's weakest folder pairing — one note from
@@ -1824,6 +1859,7 @@ fn build_code_problem(context: &mut ServeContext, params: &Value) -> Result<Valu
         inventory_path: ledger_dir.join("code-inventory.json"),
         cache_dir: context.data_dir.join("cache"),
         skill_by_hash: BTreeMap::new(),
+        recent_stems: Vec::new(),
     };
     let ledger = Arc::new(Mutex::new(crate::pipeline::new_ledger(&pipeline_config, &sources)));
     let job_id = uuid::Uuid::new_v4().to_string();

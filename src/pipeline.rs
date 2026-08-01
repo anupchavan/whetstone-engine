@@ -69,6 +69,9 @@ pub struct PipelineConfig {
     /// 0.5 neutral): shifts each source's difficulty mix so practice
     /// starts where the learner actually is.
     pub skill_by_hash: std::collections::BTreeMap<String, f64>,
+    /// Truncated stems from the learner's recent sessions; the author must
+    /// avoid their angle so back-to-back practice stops rhyming.
+    pub recent_stems: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,6 +92,12 @@ pub fn new_ledger(config: &PipelineConfig, sources: &[SourceDocument]) -> JobLed
     );
     for source in sources {
         id_input.push_str(&source.sha256);
+    }
+    // The avoid-list participates in the cache identity: a session that
+    // must not repeat last week's questions cannot replay last week's
+    // cached authoring verbatim.
+    for stem in &config.recent_stems {
+        id_input.push_str(stem);
     }
     let idempotency_key = format!("{:x}", Sha256::digest(id_input.as_bytes()));
     let now = Utc::now().to_rfc3339();
@@ -1052,7 +1061,20 @@ async fn author_chunk(job: &ChunkJob<'_>) -> Result<Vec<CandidateQuestion>> {
         let mut batch = if let Some(batch) = cached {
             batch
         } else {
-            let prompt = author_prompt(job.source, job.seeds, &group)?;
+            let mut prompt = author_prompt(job.source, job.seeds, &group)?;
+            // Anti-repetition memory: the learner keeps seeing the same
+            // angle (the iteration-count question, again) unless recently
+            // asked stems are explicitly off the table.
+            if !job.config.recent_stems.is_empty() {
+                prompt.push_str(
+                    "\n\nRECENTLY ASKED from this learner's material. Your items must share NEITHER the tested quantity NOR the framing device of any of these — a different rewording of the same ask is a failure:\n",
+                );
+                for stem in &job.config.recent_stems {
+                    prompt.push_str("- ");
+                    prompt.push_str(stem);
+                    prompt.push('\n');
+                }
+            }
             let phase = format!("author:{}:{label}", job.source.name);
             let max_tokens = ((group.len() as u32 * 3_500).clamp(8_000, 20_000) * boost).min(40_000);
             let result: Result<Value> = job
@@ -2490,6 +2512,7 @@ mod tests {
             inventory_path: "inventory.json".into(),
             cache_dir: "cache".into(),
             skill_by_hash: Default::default(),
+        recent_stems: Vec::new(),
         };
         let ledger = Mutex::new(new_ledger(&config, &[source()]));
         {
@@ -2524,6 +2547,7 @@ mod tests {
             inventory_path: "inventory.json".into(),
             cache_dir: "cache".into(),
             skill_by_hash: Default::default(),
+        recent_stems: Vec::new(),
         };
         let mut ledger = new_ledger(&config, &[source()]);
         ledger.actual_spend_usd = 3.343_317_85;

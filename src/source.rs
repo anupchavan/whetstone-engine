@@ -191,6 +191,12 @@ pub fn classify_domain(name: &str, text: &str) -> String {
                 // "general" because no group claimed them.
                 "network", "ethernet", "duplex", "router", "protocol",
                 "bandwidth", "packet", "cable", "transmission",
+                // Structural code signals: LeetCode-style notes are mostly
+                // problem statements plus C++ blocks and rarely say the
+                // word "algorithm".
+                "#include", "```", "leetcode", "time complexity",
+                "brute force", "recursion", "pointer", "sorted array",
+                "subarray", "linked list",
             ],
         ),
         ("biology", &["biology", "cell", "organism", "genetics"]),

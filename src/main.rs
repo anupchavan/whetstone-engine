@@ -245,6 +245,7 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| std::path::Path::new("."))
                     .join(".whetstone-cache"),
                 skill_by_hash: Default::default(),
+        recent_stems: Vec::new(),
             };
             let fresh_ledger = new_ledger(&config, &sources);
             let existing_ledger = fs::read(&ledger_path)
