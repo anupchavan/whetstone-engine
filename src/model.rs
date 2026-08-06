@@ -82,6 +82,12 @@ pub struct SeedProblem {
 pub struct MoveAssignment {
     pub seed_id: String,
     pub move_keys: Vec<String>,
+    /// Learner-facing shape of the task: predict | diagnose | design |
+    /// compare | reverse | explain | optimize | transfer | stress_test.
+    /// This is planned separately from the analytical move so repeated
+    /// sessions do not feel like the same trap with different nouns.
+    #[serde(default)]
+    pub experience_style: String,
     /// Composition operators applied on the top rung: lift | arm | cycle | dualize
     pub operators: Vec<String>,
     /// high | medium | low — how loudly the stem may signal the decisive move.

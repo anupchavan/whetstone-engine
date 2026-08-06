@@ -227,6 +227,7 @@ mod tests {
             moves: crate::model::MoveAssignment {
                 seed_id: "s1".into(),
                 move_keys: vec!["false-symmetry".into()],
+                experience_style: "compare".into(),
                 operators: vec![],
                 cue_visibility: "medium".into(),
                 rung: 2,

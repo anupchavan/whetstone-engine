@@ -13,6 +13,7 @@
 //! its solution = lift(invariant-under-change) ∘ cycle ∘ arm(balanced start).
 
 use crate::model::{MoveAssignment, SeedProblem};
+use std::collections::HashMap;
 
 pub struct AnalyticalMove {
     pub key: &'static str,
@@ -195,6 +196,77 @@ pub const MOVES: &[AnalyticalMove] = &[
         usually_computable: true,
     },
 ];
+
+/// The learner-visible activity shape is independent of the reasoning move.
+/// Keeping these axes separate prevents a catalogue full of good analytical
+/// tricks from turning every session into another edge-case interrogation.
+pub struct ExperienceStyle {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub instruction: &'static str,
+    pub preferred_moves: &'static [&'static str],
+}
+
+pub const EXPERIENCE_STYLES: &[ExperienceStyle] = &[
+    ExperienceStyle {
+        key: "predict",
+        label: "Predict the outcome",
+        instruction: "Give a concrete unfolding situation and ask the learner to predict the outcome before any full calculation. The payoff is seeing the mechanism drive the result.",
+        preferred_moves: &["ordering-dependence", "invariant-under-change", "conservation-accounting", "regime-shift", "causal-direction"],
+    },
+    ExperienceStyle {
+        key: "diagnose",
+        label: "Diagnose the mistake",
+        instruction: "Show a believable attempt, observation, or failure and ask for the decisive diagnosis or repair. Make the mistake substantive, not a typo or obscure language rule.",
+        preferred_moves: &["flawed-argument", "symptom-to-cause", "hidden-assumption", "false-symmetry", "consistency-check"],
+    },
+    ExperienceStyle {
+        key: "design",
+        label: "Design a solution",
+        instruction: "State a goal and constraints, then ask which setup, intervention, or construction achieves it. Several choices should be viable-looking; the source idea decides which design works.",
+        preferred_moves: &["necessary-sufficient", "constrained-tradeoff", "resource-minimality", "bounds-propagation", "capacity-limit"],
+    },
+    ExperienceStyle {
+        key: "compare",
+        label: "Compare approaches",
+        instruction: "Put two plausible methods, models, or representations side by side and ask which is appropriate under a concrete constraint and why.",
+        preferred_moves: &["minimal-pair", "faithful-translation", "constrained-tradeoff", "double-edge", "false-symmetry"],
+    },
+    ExperienceStyle {
+        key: "reverse",
+        label: "Work backwards",
+        instruction: "Start from an observable result, target, or failure and ask which input, cause, or setup could have produced it. The learner must invert the usual direction of reasoning.",
+        preferred_moves: &["symptom-to-cause", "instrument-vs-truth", "causal-direction", "bounds-propagation", "necessary-sufficient"],
+    },
+    ExperienceStyle {
+        key: "explain",
+        label: "Explain the mechanism",
+        instruction: "Ask which compact reasoning chain best explains why the result follows. Test a reusable causal or algorithmic mechanism, not recall, terminology trivia, or a single multiplication/lookup dressed up as reasoning.",
+        preferred_moves: &["conservation-accounting", "causal-direction", "invariant-under-change", "faithful-translation", "ordering-dependence"],
+    },
+    ExperienceStyle {
+        key: "optimize",
+        label: "Find the best strategy",
+        instruction: "Give a real objective and binding constraint, then ask for the best attainable value, strategy, or allocation and the reason it is optimal.",
+        preferred_moves: &["resource-minimality", "bounds-propagation", "capacity-limit", "constrained-tradeoff", "regime-shift"],
+    },
+    ExperienceStyle {
+        key: "transfer",
+        label: "Use it somewhere new",
+        instruction: "Move the source idea into an unfamiliar but natural context. The surface story changes, while the same source mechanism remains the shortest reliable route.",
+        preferred_moves: &["faithful-translation", "invariant-under-change", "regime-shift", "double-edge", "minimal-pair"],
+    },
+    ExperienceStyle {
+        key: "stress_test",
+        label: "Stress-test the rule",
+        instruction: "Probe one meaningful seam, limit, or assumption where a tempting general rule changes. Use this style sparingly and only when the boundary teaches something reusable.",
+        preferred_moves: &["edge-case", "limiting-case", "approximation-breakdown", "counterexample-hunt", "capacity-limit"],
+    },
+];
+
+pub fn find_experience_style(key: &str) -> Option<&'static ExperienceStyle> {
+    EXPERIENCE_STYLES.iter().find(|style| style.key == key)
+}
 
 /// Setup-side "what-if-not" mutations (Brown & Walter's attribute negation;
 /// the same mechanism as Evol-Instruct's in-depth evolving). Solver-side
@@ -456,6 +528,7 @@ pub fn plan_assignments(
     source_hash: &str,
     quality_tier: &str,
     learner_level: f64,
+    recent: &[MoveAssignment],
 ) -> Vec<MoveAssignment> {
     let shares = learner_shares(tier_shares(quality_tier), learner_level);
     let offset = source_hash
@@ -482,12 +555,38 @@ pub fn plan_assignments(
     for slot in 0..count.saturating_sub(assigned) {
         slots_per_rung[leftover_order[slot % leftover_order.len()].0].1 += 1;
     }
+    let mut move_usage: HashMap<&str, usize> = HashMap::new();
+    let mut style_usage: HashMap<&str, usize> = HashMap::new();
+    for assignment in recent {
+        for key in &assignment.move_keys {
+            *move_usage.entry(key.as_str()).or_default() += 1;
+        }
+        if !assignment.experience_style.is_empty() {
+            *style_usage
+                .entry(assignment.experience_style.as_str())
+                .or_default() += 1;
+        }
+    }
+
     let mut assignments = Vec::with_capacity(count);
     let mut slot_index = 0usize;
     for (rung_number, slots) in slots_per_rung {
         let spec = rung(rung_number);
         for _ in 0..slots {
             let seed = &seeds[(offset + slot_index) % seeds.len().max(1)];
+            let style = EXPERIENCE_STYLES
+                .iter()
+                .enumerate()
+                .min_by_key(|(index, style)| {
+                    (
+                        *style_usage.get(style.key).unwrap_or(&0),
+                        (index + EXPERIENCE_STYLES.len() - (offset + slot_index) % EXPERIENCE_STYLES.len())
+                            % EXPERIENCE_STYLES.len(),
+                    )
+                })
+                .map(|(_, style)| style)
+                .expect("experience style catalog is non-empty");
+            *style_usage.entry(style.key).or_default() += 1;
             let mut compatible_moves: Vec<&AnalyticalMove> = MOVES
                 .iter()
                 .filter(|move_| move_compatible(move_, seed))
@@ -497,20 +596,33 @@ pub fn plan_assignments(
             if compatible_moves.is_empty() {
                 compatible_moves = MOVES.iter().collect();
             }
+            let preferred: Vec<&AnalyticalMove> = style
+                .preferred_moves
+                .iter()
+                .filter_map(|key| compatible_moves.iter().find(|candidate| candidate.key == *key).copied())
+                .collect();
+            if preferred.len() >= spec.moves_per_item {
+                compatible_moves = preferred;
+            }
             let mut move_keys = Vec::with_capacity(spec.moves_per_item);
             for move_number in 0..spec.moves_per_item {
-                let index =
-                    (offset + slot_index * 7 + move_number * 13) % compatible_moves.len();
-                let key = compatible_moves[index].key.to_owned();
-                if !move_keys.contains(&key) {
-                    move_keys.push(key);
-                } else {
-                    move_keys.push(
-                        compatible_moves[(index + 1) % compatible_moves.len()]
-                            .key
-                            .to_owned(),
-                    );
-                }
+                let chosen = compatible_moves
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| !move_keys.iter().any(|key| key == candidate.key))
+                    .min_by_key(|(index, candidate)| {
+                        (
+                            *move_usage.get(candidate.key).unwrap_or(&0),
+                            (index + compatible_moves.len()
+                                - (offset + slot_index * 7 + move_number * 13)
+                                    % compatible_moves.len())
+                                % compatible_moves.len(),
+                        )
+                    })
+                    .map(|(_, candidate)| *candidate)
+                    .unwrap_or(compatible_moves[(offset + slot_index) % compatible_moves.len()]);
+                move_keys.push(chosen.key.to_owned());
+                *move_usage.entry(chosen.key).or_default() += 1;
             }
             let operators = if spec.use_operator {
                 vec![OPERATORS[(offset + slot_index) % OPERATORS.len()].key.to_owned()]
@@ -541,6 +653,7 @@ pub fn plan_assignments(
             assignments.push(MoveAssignment {
                 seed_id: seed.seed_id.clone(),
                 move_keys,
+                experience_style: style.key.to_owned(),
                 operators,
                 cue_visibility: spec.cue_visibility.to_owned(),
                 rung: rung_number,
@@ -583,7 +696,7 @@ mod tests {
 
     #[test]
     fn plan_covers_count_and_all_rungs() {
-        let plan = plan_assignments(15, &seeds(9), "abc123", "deep_work", 0.5);
+        let plan = plan_assignments(15, &seeds(9), "abc123", "deep_work", 0.5, &[]);
         assert_eq!(plan.len(), 15);
         for rung_number in 1..=4u8 {
             assert!(plan.iter().any(|a| a.rung == rung_number));
@@ -597,22 +710,22 @@ mod tests {
     fn single_slot_plans_respect_the_tier() {
         // With many notes each source often gets a one-question quota; the
         // single slot must land where the tier is weighted, not always rung 1.
-        let plan = plan_assignments(1, &seeds(3), "hash", "scholar", 0.5);
+        let plan = plan_assignments(1, &seeds(3), "hash", "scholar", 0.5, &[]);
         assert_eq!(plan[0].rung, 1);
-        let plan = plan_assignments(1, &seeds(3), "hash", "olympiad_studio", 0.5);
+        let plan = plan_assignments(1, &seeds(3), "hash", "olympiad_studio", 0.5, &[]);
         assert!(plan[0].rung >= 2, "olympiad single slot fell to rung 1");
         let plans: Vec<u8> = ["h1", "h2", "h3", "h4"]
             .iter()
-            .map(|h| plan_assignments(1, &seeds(3), h, "olympiad_studio", 0.5)[0].rung)
+            .map(|h| plan_assignments(1, &seeds(3), h, "olympiad_studio", 0.5, &[])[0].rung)
             .collect();
         assert!(plans.iter().any(|r| *r >= 3), "no source got a high rung: {plans:?}");
     }
 
     #[test]
     fn plan_is_deterministic_and_source_sensitive() {
-        let a = plan_assignments(10, &seeds(5), "hash-one", "deep_work", 0.5);
-        let b = plan_assignments(10, &seeds(5), "hash-one", "deep_work", 0.5);
-        let c = plan_assignments(10, &seeds(5), "hash-two", "deep_work", 0.5);
+        let a = plan_assignments(10, &seeds(5), "hash-one", "deep_work", 0.5, &[]);
+        let b = plan_assignments(10, &seeds(5), "hash-one", "deep_work", 0.5, &[]);
+        let c = plan_assignments(10, &seeds(5), "hash-two", "deep_work", 0.5, &[]);
         assert_eq!(
             serde_json::to_string(&a).unwrap(),
             serde_json::to_string(&b).unwrap()
@@ -625,7 +738,7 @@ mod tests {
 
     #[test]
     fn two_move_rungs_do_not_repeat_a_move() {
-        let plan = plan_assignments(40, &seeds(7), "xyz", "olympiad_studio", 0.5);
+        let plan = plan_assignments(40, &seeds(7), "xyz", "olympiad_studio", 0.5, &[]);
         for assignment in plan.iter().filter(|a| a.move_keys.len() == 2) {
             assert_ne!(assignment.move_keys[0], assignment.move_keys[1]);
         }
@@ -645,7 +758,7 @@ mod tests {
         let mut seed = seeds(1).remove(0);
         seed.source_kind = "procedure".into();
         seed.skill = String::new();
-        let plan = plan_assignments(8, &[seed], "misc", "olympiad_studio", 0.5);
+        let plan = plan_assignments(8, &[seed], "misc", "olympiad_studio", 0.5, &[]);
         assert!(!plan.is_empty());
         assert!(plan.iter().all(|assignment| !assignment.move_keys.is_empty()));
     }
@@ -657,7 +770,7 @@ mod tests {
         seed.skill = "two-pointer sweep over sorted values".into();
         let distortion = find_move("instrument-vs-truth").unwrap();
         assert!(!move_compatible(distortion, &seed));
-        let plan = plan_assignments(40, &[seed.clone()], "procedure", "deep_work", 0.5);
+        let plan = plan_assignments(40, &[seed.clone()], "procedure", "deep_work", 0.5, &[]);
         assert!(plan.iter().all(|assignment| assignment
             .move_keys
             .iter()
@@ -676,5 +789,21 @@ mod tests {
         assert!(move_compatible(distortion, &seed));
         assert!(mutation_compatible(find_mutation("set-in-motion").unwrap(), &seed));
         assert!(mutation_compatible(find_mutation("misalign").unwrap(), &seed));
+    }
+
+    #[test]
+    fn recent_styles_and_moves_are_deprioritized() {
+        let recent = vec![MoveAssignment {
+            seed_id: "s0".into(),
+            move_keys: vec!["edge-case".into()],
+            experience_style: "stress_test".into(),
+            ..Default::default()
+        }; 20];
+        let plan = plan_assignments(9, &seeds(5), "same-notes:new-session", "deep_work", 0.5, &recent);
+        assert!(plan.iter().all(|item| item.experience_style != "stress_test"));
+        assert!(plan.iter().all(|item| !item.move_keys.iter().any(|key| key == "edge-case")));
+        let distinct: std::collections::HashSet<_> =
+            plan.iter().map(|item| item.experience_style.as_str()).collect();
+        assert_eq!(distinct.len(), EXPERIENCE_STYLES.len() - 1);
     }
 }

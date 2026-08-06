@@ -72,6 +72,10 @@ pub struct PipelineConfig {
     /// Truncated stems from the learner's recent sessions; the author must
     /// avoid their angle so back-to-back practice stops rhyming.
     pub recent_stems: Vec<String>,
+    /// Structural assignments from recent delivered sessions. Unlike stem
+    /// similarity, these let the planner avoid repeating the same cognitive
+    /// action with cosmetically different nouns.
+    pub recent_assignments: Vec<MoveAssignment>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -98,6 +102,11 @@ pub fn new_ledger(config: &PipelineConfig, sources: &[SourceDocument]) -> JobLed
     // cached authoring verbatim.
     for stem in &config.recent_stems {
         id_input.push_str(stem);
+    }
+    for assignment in &config.recent_assignments {
+        if let Ok(encoded) = serde_json::to_string(assignment) {
+            id_input.push_str(&encoded);
+        }
     }
     let idempotency_key = format!("{:x}", Sha256::digest(id_input.as_bytes()));
     let now = Utc::now().to_rfc3339();
@@ -842,13 +851,14 @@ async fn fill_from_source(
         let plan = moves::plan_assignments(
             remaining,
             seeds,
-            &format!("{}:{attempt}", source.sha256),
+            &format!("{}:{attempt}:{idempotency_key}", source.sha256),
             &config.quality_tier,
             config
                 .skill_by_hash
                 .get(&source.sha256)
                 .copied()
                 .unwrap_or(0.5),
+            &config.recent_assignments,
         );
         let before = accept.current.lock().expect("accept lock").len();
         // First chunk stays tiny so the session can start early; later
@@ -1180,6 +1190,15 @@ fn author_prompt(
         .iter()
         .flat_map(|a| a.operators.iter().map(String::as_str))
         .collect();
+    let style_payload: Vec<Value> = group
+        .iter()
+        .filter_map(|assignment| moves::find_experience_style(&assignment.experience_style))
+        .map(|style| json!({
+            "key": style.key,
+            "label": style.label,
+            "how": style.instruction
+        }))
+        .collect();
     let operator_payload: Vec<Value> = moves::OPERATORS
         .iter()
         .filter(|o| used_operator_keys.contains(o.key))
@@ -1190,8 +1209,11 @@ fn author_prompt(
         .enumerate()
         .map(|(index, a)| {
             format!(
-                "item_{}: seed {} × moves {:?}{}{}{} · cue visibility {}",
+                "item_{}: {} · seed {} × moves {:?}{}{}{} · cue visibility {}",
                 index + 1,
+                moves::find_experience_style(&a.experience_style)
+                    .map(|style| style.label)
+                    .unwrap_or("Use it somewhere new"),
                 a.seed_id,
                 a.move_keys,
                 if a.operators.is_empty() {
@@ -1234,6 +1256,9 @@ SEEDS (source-grounded starting points):
 MOVES (the reasoning maneuver each item must force):
 {moves}
 
+EXPERIENCE STYLES (the learner activity must visibly take this shape):
+{styles}
+
 OPERATORS (transformations applied on top of the moves where assigned):
 {operators}
 
@@ -1253,6 +1278,9 @@ PREREQUISITE BRIDGE (only where assigned):
 Composition rules:
 - When the envelope contains several notes (each under a '# Note:' header), prefer items that couple principles from DIFFERENT notes. Combining topics raises transfer, not difficulty by itself — difficulty stays calibrated by the assigned rung.
 - The decisive reasoning of each item must BE its assigned move(s), instantiated concretely on its seed. Transform the seed: change the scenario, quantities, or framing so the item stands alone and is NOT the seed's own exercise re-worded.
+- Honor the assigned EXPERIENCE STYLE as a hard constraint. It controls what the learner does, not decorative wording. In particular, only a `Stress-test the rule` slot may center a boundary, degenerate input, obscure exception, or language-lawyer edge case. Other slots may mention constraints, but their payoff must remain prediction, diagnosis, design, comparison, reverse reasoning, explanation, optimization, or transfer as assigned.
+- Prefer consequential, reusable decisions over trivia. A fair question should leave the learner with a compact idea they would want to remember; do not manufacture difficulty from an obscure exception, fussy convention, or useless one-off case.
+- ALGORITHMIC COMPLEXITY QUALITY BAR: never turn a constant-size record layout into arithmetic about field bytes, metadata bytes, or object headers and then ask the learner to attach a Big-O label. That is bookkeeping, not algorithm practice. A useful space/time question must force a consequential comparison between implementations, identify peak live state, derive a recurrence or amortized bound, or connect a data-structure choice to behavior on a concrete workload.
 - With two moves, the solution path must genuinely require both — one to see the structure, one to finish — not two disjoint sub-questions.
 - Where an operator is assigned, apply its transformation to the move (e.g. lift the invariant onto a process, run a full cycle and compare, choose the arming initial condition, or pose the dual).
 - Cue visibility HIGH: the stem may point toward the relevant principle. MEDIUM: neutral statement, no signposting. LOW: the surface framing should make a tempting WRONG approach look natural; nothing in the wording may name or hint the productive move. Never name a move in any stem.
@@ -1308,6 +1336,7 @@ Detected domain: {domain}"#,
         count = group.len(),
         seeds = serde_json::to_string_pretty(&seed_payload)?,
         moves = serde_json::to_string(&move_payload)?,
+        styles = serde_json::to_string(&style_payload)?,
         operators = serde_json::to_string(&operator_payload)?,
         assignments = assignments.join("\n"),
         mutations = if mutation_payload.is_empty() {
@@ -1637,6 +1666,9 @@ async fn grounded_review(
         "Act as an independent grounded fidelity, construct, presentation, and novelty reviewer. The registered source envelope precedes this instruction. For each candidate: verify every tested premise and the key are supported by or validly derived from the envelope plus elementary prerequisites; check the worked solution for errors; reject copied or near-paraphrased source exercises; reject ambiguity, hidden conventions, cues that give the answer away, or distractors that are not genuinely plausible. Set presentation=false when code, shell text, or filenames appear inside math delimiters or \texttt instead of backtick inline code (a stray $ from code text breaks rendering), when a program-level expression uses LaTeX operators or spacing (\\leftarrow, \\&, \\,) instead of plain backtick code, or when the same symbol switches notation between mentions (math $X$ in the stem but plain X or `X` in an option). Set presentation=false for any stem that is not SELF-CONTAINED: if it references data, objects, quantities, or procedures that are only defined in the source (e.g. counts of an unstated thing, rows of an unstated structure, \"the process\" without saying which), the learner cannot even parse the question — the full setup must live in the stem, only the solution route may be hidden. Also set presentation=false when the stem coins or imports a compressed term (\"k-jump scan\", \"absent target\") without a one-clause gloss at first use — a learner who knows the topic must parse every phrase in one read; terms the source itself teaches need no gloss. Reject silently mixed time/unit representations. Items marked oracle_verdict=proved have machine-verified keys — do not second-guess the key itself, focus on fidelity, clarity, and construct. novelty=false means the item is routine formula substitution or recall; note that rung 1–2 items are ALLOWED to be standard applications (novelty is only enforced upstream for rung ≥ 3), so still report novelty honestly but judge construct_quality on fairness and correctness, not on brilliance. CONSTRUCT LITMUS: validate target_skill/where_used/why_necessary and set construct_quality=false if the claimed source skill is not load-bearing. Decisive counterfactual: remove the creative twist, or assume its preprocessing is already done; if the learner no longer needs the source technique, reject. Each candidate carries blind_route and blind_answer_text: a solver's stem-only solution, recorded WITHOUT seeing the options or any skill label. Set skill_bypassed=true when that route (or plain option elimination) reaches the key without exercising target_skill. PROVENANCE: every decisive inference must be covered by the source, the stem itself, or a genuine learner-level prerequisite — a language- or domain-specific edge rule YOU happen to know is NOT an ordinary prerequisite; if such a rule is decisive and neither sourced nor stated, set fidelity=false. LOST FUNCTIONS: for any item that removes, substitutes, or declares redundant a component, list every function the source attributes to that component; the keyed condition must neutralize ALL of them — a sufficiency claim covering only one documented function fails correctness, and wording like 'actually valid' may not exceed the source's simplified model. LEMMAS: verify each quantitative claim inside the worked solution (bounds, off-by-one counts, case splits) — a correct final key does not validate intermediate lemmas, and a false lemma fails correctness. CAPABILITY: ask what capability emphasized by the source a correct answer demonstrates; if the honest answer is only 'evaluated one small input', cap assessment_level at understanding unless the source section is chiefly procedural execution. Also reject when any prominent condition is inert—removing it changes neither answer, algorithmic decision, nor plausible distractor. A stated tie rule needs a real tie. For procedure seeds at rung ≥3 reject tiny inspectable instances, failure to execute the technique, unrelated preprocessing as the main work, or no invariant/pointer choice/boundary/complexity decision. Return essential_inferences as the confirmed number of dependent reasoning steps; fewer than two cannot pass rung ≥3. Report stem_leakage=true when the stem states the very fact the item claims to test, so the learner repeats rather than retrieves — including any MUST-be-true item whose key is the only stem-entailed statement while every distractor merely adds an unsupported detail (that tests textual entailment, not the subject). Distinguish SETUP facts (scenario givens the learner must be given) from TARGET facts (what the learner must retrieve or apply from study): quoting a target fact is leakage no matter how the ask is framed. In particular, when target_skill is stating, interpreting, or restating a definition, law, or classification and the stem quotes that very text, the item is reading comprehension — stem_leakage=true, and 'interpretation of the quote' is not an exemption. When blind_route names entailment or paraphrase from text quoted in the stem, set skill_bypassed=true. Report distractor_independence=false when two or more distractors fall to one generic elimination; each distractor should embody a DISTINCT misconception about the source material. Report assessment_level (recall|understanding|application|transfer) for what the item actually demands, and mastery_weight 0..1: how strongly a correct answer evidences the declared target_skill (leaked or bypassable items rate low; items where the skill is the decisive bottleneck rate high). Set accept=true only when every applicable boolean gate is true. Keep each reason under 240 characters. CANDIDATES:\n{}",
         serde_json::to_string(&payload)?
     );
+    let task = format!(
+        "QUALITY OVERRIDE: byte-count bookkeeping is not a legitimate standard application. Reject any item that merely multiplies records by field sizes, adds metadata/header bytes, and attaches a Big-O label. A useful complexity item must compare implementations, reason about peak live state, derive a recurrence or amortized bound, or expose a workload-dependent tradeoff.\n\n{task}"
+    );
     let mut cap = (candidates.len() as u32 * 800).clamp(6_000, 12_000);
     for attempt in 0..2 {
         let result: Result<Value> = client
@@ -1759,6 +1791,52 @@ fn script_letter_map_matches(item: &CandidateQuestion) -> bool {
     true
 }
 
+/// Some constructs are reliably useless even when a fluent reviewer praises
+/// them. Keep this deterministic: no byte-accounting exercise may masquerade
+/// as algorithmic complexity practice simply by appending `O(N)`.
+fn low_value_construct(item: &CandidateQuestion) -> Option<&'static str> {
+    let stem = item.stem.to_ascii_lowercase();
+    let skill = item.target_skill.to_ascii_lowercase();
+    let route = format!(
+        "{} {} {}",
+        item.where_used, item.why_necessary, item.worked_solution
+    )
+    .to_ascii_lowercase();
+    let byte_options = item
+        .options
+        .iter()
+        .filter(|option| option.to_ascii_lowercase().contains("byte"))
+        .count();
+    let big_o_options = item
+        .options
+        .iter()
+        .filter(|option| {
+            let lower = option.to_ascii_lowercase();
+            lower.contains("o(") || lower.contains("o\\left(")
+        })
+        .count();
+    let asks_space_class = stem.contains("asymptotic")
+        || stem.contains("auxiliary-space")
+        || stem.contains("auxiliary space")
+        || stem.contains("space cost");
+    let explicit_record_bookkeeping = stem.contains("byte")
+        && (stem.contains("record") || stem.contains("field") || stem.contains("metadata"));
+    let declared_route_is_multiplication = route.contains("multipl")
+        || route.contains("per record")
+        || skill.contains("explicitly stored")
+        || skill.contains("interval collection");
+
+    if asks_space_class
+        && explicit_record_bookkeeping
+        && declared_route_is_multiplication
+        && byte_options >= 3
+        && big_o_options >= 3
+    {
+        return Some("byte-count bookkeeping disguised as algorithmic complexity");
+    }
+    None
+}
+
 fn local_gate(
     item: &CandidateQuestion,
     existing: &HashSet<String>,
@@ -1804,6 +1882,9 @@ fn local_gate(
     }
     if item.decisive_insight.trim().chars().count() < 15 {
         return Err("decisive insight too short".into());
+    }
+    if let Some(reason) = low_value_construct(item) {
+        return Err(reason.into());
     }
     if item.evidence.is_empty()
         || item
@@ -2181,6 +2262,7 @@ mod tests {
         MoveAssignment {
             seed_id: "s1".into(),
             move_keys: vec!["false-symmetry".into()],
+            experience_style: "compare".into(),
             operators: vec![],
             cue_visibility: "medium".into(),
             rung: 2,
@@ -2317,6 +2399,22 @@ mod tests {
         let mut q = valid_item();
         q.options[3] = "one".into();
         assert!(local_gate(&q, &HashSet::new()).is_err());
+    }
+
+    #[test]
+    fn local_gate_rejects_byte_bookkeeping_as_complexity_practice() {
+        let mut q = valid_item();
+        q.stem = "An array stores each of N records as two 8-byte fields plus a fixed 24-byte metadata block. Which byte count and asymptotic auxiliary-space cost are correct?".into();
+        q.target_skill = "Determine auxiliary space from an explicitly stored interval collection.".into();
+        q.where_used = "Multiply the per-record bytes by N and add the metadata.".into();
+        q.options = vec![
+            "6024 bytes and O(N)".into(),
+            "12024 bytes and O(N)".into(),
+            "12024 bytes and O(N^2)".into(),
+            "40 bytes and O(1)".into(),
+        ];
+        let verdict = local_gate(&q, &HashSet::new());
+        assert!(matches!(verdict, Err(reason) if reason.contains("byte-count bookkeeping")));
     }
 
     #[test]
@@ -2512,7 +2610,8 @@ mod tests {
             inventory_path: "inventory.json".into(),
             cache_dir: "cache".into(),
             skill_by_hash: Default::default(),
-        recent_stems: Vec::new(),
+            recent_stems: Vec::new(),
+            recent_assignments: Vec::new(),
         };
         let ledger = Mutex::new(new_ledger(&config, &[source()]));
         {
@@ -2547,7 +2646,8 @@ mod tests {
             inventory_path: "inventory.json".into(),
             cache_dir: "cache".into(),
             skill_by_hash: Default::default(),
-        recent_stems: Vec::new(),
+            recent_stems: Vec::new(),
+            recent_assignments: Vec::new(),
         };
         let mut ledger = new_ledger(&config, &[source()]);
         ledger.actual_spend_usd = 3.343_317_85;
